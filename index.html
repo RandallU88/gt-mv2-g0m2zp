@@ -10095,6 +10095,804 @@ function vwImportEdits(edits){
   if(typeof vecRecomputeSim === "function") vecRecomputeSim();
 }
 
+// ---------------------------------------------------------------- GT-Mass V2: living traffic, people, trains and boats
+// Art reuses the original Government Tycoon painters (paintVehicle, walkerSprite, carSprite, paintBoat),
+// drawn in screen pixels so they stay readable on the real-scale vector map.
+
+const LIFE = {
+  ready: false,
+  vehicles: [], vPool: [],
+  peds: [], pPool: [],
+  trains: [], boats: [],
+  rails: [], river: null,
+  attract: [], attractGrid: null,
+  vehSprites: new Map(), pedSprites: new Map(),
+  clock: 0,
+  stats: { vehDrawn: 0, pedDrawn: 0, trainDrawn: 0, boatDrawn: 0, spawned: 0 },
+  seed: 20261230,
+  demand: 1,
+  syncT: 0,
+};
+VW.life = LIFE;
+VW.trains = LIFE.trains;
+VW.boats = LIFE.boats;
+
+const LIFE_CAR_COLS = ["#A8452F","#3E6F8C","#E6E0D2","#4F7A55","#C49A3C","#6B5A7A","#8A9299","#2E3A4C"];
+const LIFE_TRUCK_COLS = ["#A8452F","#2F6FA8","#3E7A5C","#C07A1E","#E6E0D2"];
+const LIFE_BUS_COLS = ["#2F6FA8","#3E7A5C","#A8452F"];
+const LIFE_SHIRTS = ["#2D5A88","#A8563F","#4F6B55","#C49A3C","#6E4A3A","#5B6B7C","#8A4636","#3F4A5E","#B5654A","#E6E0D2"];
+const LIFE_SKINS = ["#F1C9A5","#D9A276","#A86B43","#7A4B2E","#E8B58C"];
+const LIFE_FREIGHT = ["#8C4A32","#3E5C76","#6B6F3A","#7A3A30","#4A4F57"];
+
+function lifeRnd(){ LIFE.seed = (Math.imul(LIFE.seed, 1664525) + 1013904223) >>> 0; return LIFE.seed / 4294967296; }
+function lifePick(a){ return a[Math.floor(lifeRnd() * a.length)]; }
+function lifeAngDiff(a, b){ let d = b - a; while(d > Math.PI) d -= Math.PI * 2; while(d < -Math.PI) d += Math.PI * 2; return d; }
+
+function lifeView(){
+  const z = cam.z;
+  return { z, x0: -cam.x / z, y0: -cam.y / z, x1: (viewW - cam.x) / z, y1: (viewH - cam.y) / z };
+}
+
+// Distance from a point to an edge polyline, with the distance along the edge.
+function lifeEdgeDist(e, x, y){
+  const p = e.pts; let best = Infinity, along = 0, run = 0;
+  for(let i = 0; i < p.length - 2; i += 2){
+    const ax = p[i], ay = p[i+1], bx = p[i+2], by = p[i+3];
+    const dx = bx - ax, dy = by - ay, L2 = dx*dx + dy*dy;
+    let t = L2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / L2 : 0;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const d = Math.hypot(x - (ax + dx * t), y - (ay + dy * t));
+    const seg = Math.sqrt(L2);
+    if(d < best){ best = d; along = run + seg * t; }
+    run += seg;
+  }
+  return { d: best, along };
+}
+
+// Position and heading at distance s (from n0) along a polyline.
+function lifeAt(pts, s, out){
+  let rem = Math.max(0, s);
+  const n = pts.length;
+  for(let i = 0; i < n - 2; i += 2){
+    const ax = pts[i], ay = pts[i+1], bx = pts[i+2], by = pts[i+3];
+    const seg = Math.hypot(bx - ax, by - ay);
+    if(rem <= seg || i >= n - 4){
+      const t = seg > 1e-4 ? Math.min(1, rem / seg) : 0;
+      out.x = ax + (bx - ax) * t; out.y = ay + (by - ay) * t;
+      out.ang = Math.atan2(by - ay, bx - ax);
+      // Smooth the heading across polyline vertices so curves do not snap.
+      const blend = 4;
+      if(seg - rem < blend && i < n - 4){
+        const cx = pts[i+4], cy = pts[i+5];
+        const na = Math.atan2(cy - by, cx - bx);
+        const f = (blend - (seg - rem)) / (blend * 2);
+        out.ang += lifeAngDiff(out.ang, na) * Math.max(0, f);
+      } else if(rem < blend && i > 0){
+        const px = pts[i-2], py = pts[i-1];
+        const pa = Math.atan2(ay - py, ax - px);
+        const f = (blend - rem) / (blend * 2);
+        out.ang += lifeAngDiff(out.ang, pa) * Math.max(0, f);
+      }
+      return out;
+    }
+    rem -= seg;
+  }
+  out.x = pts[0]; out.y = pts[1]; out.ang = 0;
+  return out;
+}
+const LIFE_PT = { x: 0, y: 0, ang: 0 };
+
+// ---------------------------------------------------------------- setup
+function lifeBuildAttractors(){
+  LIFE.attract = [];
+  const dt = VW.views.downtown || [VW.W * 0.5, VW.H * 0.5];
+  for(const b of VW.buildings){
+    if(b.dead) continue;
+    const g = b.gt || "";
+    let w = 0, r = 0;
+    if(g === "park" || g === "square" || g === "trails"){ w = 3; r = 160; }
+    else if(g === "elementary" || g === "middle" || g === "high"){ w = 3; r = 170; }
+    else if(b.cat === 5 || g === "church"){ w = 2; r = 110; }
+    else if(b.cat === 2 && g){ w = 2; r = 90; }
+    else if(b.cat === 2){ w = 1; r = 70; }
+    if(w) LIFE.attract.push({ x: b.x, y: b.y, w, r });
+  }
+  LIFE.attractGrid = {};
+  LIFE.attract.forEach((a, i) => {
+    const cx0 = Math.floor((a.x - a.r) / CELL_M), cx1 = Math.floor((a.x + a.r) / CELL_M);
+    const cy0 = Math.floor((a.y - a.r) / CELL_M), cy1 = Math.floor((a.y + a.r) / CELL_M);
+    for(let cx = cx0; cx <= cx1; cx++) for(let cy = cy0; cy <= cy1; cy++){
+      const k = cx + "," + cy;
+      (LIFE.attractGrid[k] || (LIFE.attractGrid[k] = [])).push(i);
+    }
+  });
+  LIFE.downtown = dt;
+}
+
+function lifePedWeight(e){
+  if(e.dead || e.bridge || e.cls < 5 || e.cls > 9 || e.len < 12) return 0;
+  const mx = (e.minX + e.maxX) * 0.5, my = (e.minY + e.maxY) * 0.5;
+  let w = e.cls === 9 ? 1 : e.cls === 10 ? 0 : 1.6;
+  const nm = e.name || "";
+  if(nm.indexOf("Lincoln") === 0 || nm.indexOf("Erie") === 0) w += 3;
+  const dd = Math.hypot(mx - LIFE.downtown[0], my - LIFE.downtown[1]);
+  if(dd < 700) w += 4 * (1 - dd / 700);
+  const ids = LIFE.attractGrid[Math.floor(mx / CELL_M) + "," + Math.floor(my / CELL_M)] || [];
+  let bonus = 0;
+  for(const i of ids){
+    const a = LIFE.attract[i];
+    const d = Math.hypot(mx - a.x, my - a.y);
+    if(d < a.r) bonus += a.w * (1 - d / a.r);
+  }
+  return w + Math.min(4, bonus);
+}
+
+function lifeVehWeight(e){
+  if(e.dead || e.len < 8) return 0;
+  const c = e.cls;
+  let w = c <= 2 ? 7 : c <= 4 ? 5 : c === 5 ? 5 : c === 6 ? 3.6 : c === 7 ? 2.4 : c === 8 ? 1.4 : c === 9 ? 1 : 0.25;
+  const mx = (e.minX + e.maxX) * 0.5, my = (e.minY + e.maxY) * 0.5;
+  const dd = Math.hypot(mx - LIFE.downtown[0], my - LIFE.downtown[1]);
+  if(dd < 800) w *= 1 + 0.8 * (1 - dd / 800);
+  return w * Math.min(e.len, 400);
+}
+
+function lifeIsHighway(e){
+  if(e.cls <= 4) return true;
+  const nm = e.name || "";
+  return /\bUS 30\b|\bSR 21\b/.test(nm) && e.cls <= 5;
+}
+function lifeIsArterial(e){ return e.cls <= 6; }
+
+function lifeChainLines(lines, tol){
+  // Join polylines whose endpoints meet (within tol) into long routes.
+  const parts = lines.map(p => p.slice());
+  const used = new Array(parts.length).fill(false);
+  const routes = [];
+  const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= tol;
+  const endOf = p => [p[p.length - 2], p[p.length - 1]];
+  const startOf = p => [p[0], p[1]];
+  for(let i = 0; i < parts.length; i++){
+    if(used[i]) continue;
+    used[i] = true;
+    let route = parts[i].slice();
+    let grew = true;
+    while(grew){
+      grew = false;
+      for(let j = 0; j < parts.length; j++){
+        if(used[j]) continue;
+        const p = parts[j];
+        const re = endOf(route), rs = startOf(route);
+        if(near(re, startOf(p))){ route = route.concat(p.slice(2)); }
+        else if(near(re, endOf(p))){ const q = []; for(let k = p.length - 2; k >= 0; k -= 2) q.push(p[k], p[k+1]); route = route.concat(q.slice(2)); }
+        else if(near(rs, endOf(p))){ route = p.slice(0, -2).concat(route); }
+        else if(near(rs, startOf(p))){ const q = []; for(let k = p.length - 2; k >= 0; k -= 2) q.push(p[k], p[k+1]); route = q.slice(0, -2).concat(route); }
+        else continue;
+        used[j] = true; grew = true;
+      }
+    }
+    routes.push(route);
+  }
+  return routes;
+}
+
+function lifeCum(pts){
+  const cum = [0];
+  for(let i = 2; i < pts.length; i += 2) cum.push(cum[cum.length - 1] + Math.hypot(pts[i] - pts[i-2], pts[i+1] - pts[i-1]));
+  return cum;
+}
+
+function lifeBuildRails(){
+  const lines = VW.rail.filter(r => r.pts && r.pts.length >= 4).map(r => r.pts);
+  const routes = lifeChainLines(lines, 14).map(pts => ({ pts, cum: lifeCum(pts) }));
+  for(const r of routes) r.len = r.cum[r.cum.length - 1];
+  routes.sort((a, b) => b.len - a.len);
+  LIFE.rails = routes.filter(r => r.len > 2500).slice(0, 3);
+}
+
+function lifeBuildRiver(){
+  const lines = VW.waterLines.filter(l => l.name === "Tuscarawas River").map(l => l.pts);
+  if(!lines.length){ LIFE.river = null; return; }
+  const routes = lifeChainLines(lines, 5).map(pts => ({ pts, cum: lifeCum(pts) }));
+  routes.sort((a, b) => b.cum[b.cum.length - 1] - a.cum[a.cum.length - 1]);
+  const r = routes[0];
+  r.len = r.cum[r.cum.length - 1];
+  LIFE.river = r;
+}
+
+function lifeInit(){
+  if(!VW.edges.length) return;
+  lifeBuildAttractors();
+  lifeBuildRails();
+  lifeBuildRiver();
+  LIFE.ready = true;
+  LIFE.vehicles.length = 0; LIFE.peds.length = 0; LIFE.trains.length = 0; LIFE.boats.length = 0;
+  VW.vehicles = LIFE.vehicles;
+  VW.peds = LIFE.peds;
+  // Freight trains on the longest rail routes.
+  LIFE.rails.forEach((r, i) => {
+    const cars = i === 0 ? 9 : 6;
+    LIFE.trains.push({ route: r, s: r.len * (0.2 + 0.3 * i), dir: i % 2 ? -1 : 1, speed: 17 + i * 2, cars, x: 0, y: 0, ang: 0 });
+  });
+  if(LIFE.river){
+    const rv = LIFE.river;
+    for(let i = 0; i < 7; i++){
+      LIFE.boats.push({ s: rv.len * (0.08 + 0.13 * i), dir: i % 2 ? -1 : 1, speed: 1.4 + lifeRnd() * 0.9,
+        type: i % 3 === 0 ? "motor" : "kayak", col: lifePick(["#C0492F","#E0B33A","#3E7A5C","#2F6FA8","#C86224"]),
+        phase: lifeRnd() * 6.28, x: 0, y: 0, ang: 0, off: (lifeRnd() - 0.5) * 8 });
+    }
+  }
+  lifeSync(true);
+  lifeUpdate(0.05);
+}
+
+// ---------------------------------------------------------------- demand from the simulation
+function lifeDemandFactor(){
+  const st = (typeof S !== "undefined" && S && S.stats) || {};
+  const pop = st.population || 32338;
+  let f = clamp(0.55 + 0.45 * pop / 32338, 0.5, 1.5);
+  if(typeof st.employment === "number") f *= clamp(0.8 + 0.2 * st.employment, 0.8, 1.05);
+  const hook = VW.hooks && VW.hooks.trafficCounts;
+  if(hook && hook.loaded && hook.data){
+    const vals = Object.values(hook.data).map(v => v && v.aadt).filter(v => typeof v === "number" && v > 0);
+    if(vals.length){
+      const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+      f *= clamp(avg / 8000, 0.6, 1.6);
+    }
+  }
+  if(typeof dayClock === "number" && typeof dayPhase === "function"){
+    const ph = dayPhase();
+    f *= ph === "morning" ? 1.25 : ph === "afternoon" ? 1.2 : 0.9;
+  }
+  return f;
+}
+
+function lifeTargets(v){
+  const area = Math.max(1, (v.x1 - v.x0) * (v.y1 - v.y0)) / 1e6; // km2
+  const d = LIFE.demand;
+  let veh = Math.round(clamp(area * 46, 10, 150) * d);
+  let ped = Math.round(clamp(area * 60, 12, 170) * d);
+  if(v.z < 0.3) veh = 0;
+  if(v.z < 0.45) ped = 0;
+  return { veh, ped };
+}
+
+// ---------------------------------------------------------------- vehicles
+function lifeLaneOffset(e){
+  if(e.oneway) return e.lanes >= 2 ? Math.min(1.8, e.width * 0.2) : 0;
+  return clamp(e.width * 0.25, 1.5, 3.6);
+}
+
+function lifeSpeed(e, kind){
+  const c = e.cls;
+  let s = c <= 2 ? 27 : c <= 4 ? 22 : c === 5 ? 15.5 : c === 6 ? 13.5 : c === 7 ? 12 : c === 8 ? 11 : c === 9 ? 9.5 : 6.5;
+  if(kind === "bus" || kind === "semi") s *= 0.88;
+  return s;
+}
+
+function lifePickKind(e){
+  const r = lifeRnd();
+  if(lifeIsHighway(e)){
+    if(r < 0.22) return "semi";
+    if(r < 0.34) return "delivery";
+    if(r < 0.52) return "pickup";
+    return "car";
+  }
+  if(lifeIsArterial(e)){
+    if(r < 0.07) return "bus";
+    if(r < 0.15) return "delivery";
+    if(r < 0.34) return "pickup";
+    return "car";
+  }
+  if(r < 0.03 && e.cls <= 7) return "delivery";
+  if(r < 0.24) return "pickup";
+  return "car";
+}
+
+function lifeSpawnVehicle(v, edges, weights, total){
+  let t = lifeRnd() * total, idx = 0;
+  for(let i = 0; i < edges.length; i++){ t -= weights[i]; if(t <= 0){ idx = i; break; } }
+  const e = edges[idx];
+  const o = v || LIFE.vPool.pop() || {};
+  const kind = lifePickKind(e);
+  o.eid = e.id; o.dir = e.oneway ? 1 : (lifeRnd() < 0.5 ? 1 : -1);
+  o.dist = lifeRnd() * e.len;
+  o.kind = kind;
+  o.col = kind === "bus" ? lifePick(LIFE_BUS_COLS) : (kind === "delivery" || kind === "semi") ? lifePick(LIFE_TRUCK_COLS) : lifePick(LIFE_CAR_COLS);
+  o.pace = 0.86 + lifeRnd() * 0.28;
+  o.speed = lifeSpeed(e, kind) * o.pace;
+  o.turn = 0; o.turnLen = 1; o.fresh = 0;
+  o.x = e.pts[0]; o.y = e.pts[1]; o.ang = 0;
+  o.id = e.id;
+  if(!v) LIFE.vehicles.push(o);
+  LIFE.stats.spawned++;
+  lifePlaceVehicle(o);
+  return o;
+}
+
+function lifePlaceVehicle(o){
+  const e = VW.edges[o.eid];
+  if(!e) return;
+  const s = o.dir > 0 ? o.dist : e.len - o.dist;
+  lifeAt(e.pts, s, LIFE_PT);
+  const ang = o.dir > 0 ? LIFE_PT.ang : LIFE_PT.ang + Math.PI;
+  const off = lifeLaneOffset(e);
+  let x = LIFE_PT.x - Math.sin(ang) * off;
+  let y = LIFE_PT.y + Math.cos(ang) * off;
+  let a = ang;
+  if(o.turn > 0){
+    // Blend from the previous lane position through the intersection for a smooth turn.
+    const u = 1 - o.turn / o.turnLen;
+    const k = u * u * (3 - 2 * u);
+    const fx = o.tx0 + Math.cos(o.ta0) * (o.turnLen - o.turn) * 0.55;
+    const fy = o.ty0 + Math.sin(o.ta0) * (o.turnLen - o.turn) * 0.55;
+    x = fx + (x - fx) * k;
+    y = fy + (y - fy) * k;
+    a = o.ta0 + lifeAngDiff(o.ta0, ang) * k;
+  }
+  o.x = x; o.y = y; o.ang = a;
+}
+
+function lifeNextEdge(o, e){
+  const node = o.dir > 0 ? e.n1 : e.n0;
+  const outs = (VW.adj[node] || []).filter(a => !VW.edges[a.eid].dead);
+  const fwd = outs.filter(a => a.eid !== o.eid || !e.oneway && outs.length === 1);
+  let cands = outs.filter(a => a.eid !== o.eid);
+  if(o.kind === "semi"){
+    const hw = cands.filter(a => lifeIsHighway(VW.edges[a.eid]));
+    if(hw.length) cands = hw;
+  } else if(o.kind === "bus"){
+    const ar = cands.filter(a => VW.edges[a.eid].cls <= 7);
+    if(ar.length) cands = ar;
+  }
+  if(!cands.length){
+    if(e.oneway){
+      // One-way dead end: restart elsewhere later; turn around only if nothing else exists.
+      if(outs.length) cands = outs;
+      else return null;
+    } else {
+      return { reverse: true };
+    }
+  }
+  // Prefer continuing straight; weight by road class.
+  const inAng = o.ang;
+  let total = 0;
+  const ws = cands.map(a => {
+    const ne = VW.edges[a.eid];
+    const s = a.dir > 0 ? 0 : ne.len;
+    lifeAt(ne.pts, a.dir > 0 ? Math.min(6, ne.len) : Math.max(0, ne.len - 6), LIFE_PT);
+    const outAng = a.dir > 0 ? LIFE_PT.ang : LIFE_PT.ang + Math.PI;
+    const turn = Math.abs(lifeAngDiff(inAng, outAng));
+    let w = turn < 0.5 ? 3 : turn < 1.9 ? 1.2 : 0.5;
+    w *= ne.cls <= 6 ? 1.6 : ne.cls <= 8 ? 1.1 : ne.cls === 9 ? 0.8 : 0.35;
+    total += w;
+    return w;
+  });
+  let t = lifeRnd() * total;
+  for(let i = 0; i < cands.length; i++){ t -= ws[i]; if(t <= 0) return cands[i]; }
+  return cands[cands.length - 1];
+}
+
+function lifeUpdateVehicles(dt, view){
+  const margin = 140;
+  const x0 = view.x0 - margin, x1 = view.x1 + margin, y0 = view.y0 - margin, y1 = view.y1 + margin;
+  for(let i = LIFE.vehicles.length - 1; i >= 0; i--){
+    const o = LIFE.vehicles[i];
+    let e = VW.edges[o.eid];
+    if(!e || e.dead){ LIFE.vPool.push(o); LIFE.vehicles.splice(i, 1); continue; }
+    o.dist += o.speed * dt;
+    let guard = 0;
+    while(o.dist >= e.len && guard++ < 4){
+      const over = o.dist - e.len;
+      const px = o.x, py = o.y, pa = o.ang;
+      const nx = lifeNextEdge(o, e);
+      if(!nx){ o.dist = e.len; break; }
+      if(nx.reverse){
+        o.dir = -o.dir; o.dist = over;
+      } else {
+        o.eid = nx.eid; o.dir = nx.dir; o.dist = over;
+        const ne = VW.edges[o.eid];
+        o.tx0 = px; o.ty0 = py; o.ta0 = pa;
+        o.turnLen = Math.min(16, Math.max(6, ne.len * 0.5));
+        o.turn = o.turnLen;
+        o.speed = lifeSpeed(ne, o.kind) * o.pace;
+      }
+      e = VW.edges[o.eid];
+    }
+    if(o.turn > 0) o.turn = Math.max(0, o.turn - o.speed * dt);
+    lifePlaceVehicle(o);
+    if(o.x < x0 || o.x > x1 || o.y < y0 || o.y > y1){ LIFE.vPool.push(o); LIFE.vehicles.splice(i, 1); }
+  }
+}
+
+// ---------------------------------------------------------------- people
+function lifeSpawnPed(p, edges, weights, total, yard){
+  let t = lifeRnd() * total, idx = 0;
+  for(let i = 0; i < edges.length; i++){ t -= weights[i]; if(t <= 0){ idx = i; break; } }
+  const e = edges[idx];
+  const o = p || LIFE.pPool.pop() || {};
+  o.eid = e.id; o.dir = lifeRnd() < 0.5 ? 1 : -1; o.side = lifeRnd() < 0.5 ? 1 : -1;
+  o.dist = lifeRnd() * e.len;
+  o.speed = 1.15 + lifeRnd() * 0.6;
+  o.col = lifePick(LIFE_SHIRTS);
+  o.shirt = o.col;
+  o.skin = lifePick(LIFE_SKINS);
+  o.phase = lifeRnd() * 6.28;
+  o.yard = !!yard;
+  o.staff = null; o.wait = 0;
+  o.x = e.pts[0]; o.y = e.pts[1];
+  if(!p) LIFE.peds.push(o);
+  lifePlacePed(o);
+  return o;
+}
+
+function lifeSpawnYard(view){
+  // A person in a residential yard, standing near a house and strolling a few meters.
+  for(let tries = 0; tries < 12; tries++){
+    const x = view.x0 + lifeRnd() * (view.x1 - view.x0), y = view.y0 + lifeRnd() * (view.y1 - view.y0);
+    const ids = vwQueryCells(VW.bldgGrid, x - 30, y - 30, x + 30, y + 30);
+    for(const id of ids){
+      const b = VW.buildings[id];
+      if(!b || b.dead || b.cat !== 0) continue;
+      const o = LIFE.pPool.pop() || {};
+      const a = lifeRnd() * Math.PI * 2, r = Math.max(b.w, b.d) * 0.5 + 4 + lifeRnd() * 5;
+      o.yard = true; o.eid = -1; o.hx = b.x + Math.cos(a) * r; o.hy = b.y + Math.sin(a) * r;
+      o.x = o.hx; o.y = o.hy; o.tx = o.hx; o.ty = o.hy;
+      o.speed = 0.7 + lifeRnd() * 0.4; o.wait = lifeRnd() * 3;
+      o.col = lifePick(LIFE_SHIRTS); o.shirt = o.col; o.skin = lifePick(LIFE_SKINS);
+      o.phase = lifeRnd() * 6.28; o.staff = null; o.side = 1; o.dir = 1;
+      LIFE.peds.push(o);
+      return o;
+    }
+  }
+  return null;
+}
+
+function lifePlacePed(o){
+  const e = VW.edges[o.eid];
+  if(!e) return;
+  const s = o.dir > 0 ? o.dist : e.len - o.dist;
+  lifeAt(e.pts, s, LIFE_PT);
+  const side = o.dir > 0 ? o.side : -o.side;
+  const off = (e.width * 0.5 + 1.9) * side;
+  o.x = LIFE_PT.x - Math.sin(LIFE_PT.ang) * off;
+  o.y = LIFE_PT.y + Math.cos(LIFE_PT.ang) * off;
+}
+
+function lifeUpdatePeds(dt, view){
+  const margin = 80;
+  for(let i = LIFE.peds.length - 1; i >= 0; i--){
+    const o = LIFE.peds[i];
+    o.phase += dt * 6;
+    if(o.yard){
+      if(o.wait > 0) o.wait -= dt;
+      else {
+        const dx = o.tx - o.x, dy = o.ty - o.y, d = Math.hypot(dx, dy), st = o.speed * dt;
+        if(d <= st){ o.x = o.tx; o.y = o.ty; o.wait = 1.5 + lifeRnd() * 4; const a = lifeRnd() * Math.PI * 2, r = lifeRnd() * 5; o.tx = o.hx + Math.cos(a) * r; o.ty = o.hy + Math.sin(a) * r; }
+        else { o.x += dx / d * st; o.y += dy / d * st; }
+      }
+    } else {
+      let e = VW.edges[o.eid];
+      if(!e || e.dead){ LIFE.pPool.push(o); LIFE.peds.splice(i, 1); continue; }
+      o.dist += o.speed * dt;
+      if(o.dist >= e.len){
+        const node = o.dir > 0 ? e.n1 : e.n0;
+        const outs = (VW.adj[node] || []).filter(a => { const ne = VW.edges[a.eid]; return !ne.dead && !ne.bridge && ne.cls >= 5 && ne.cls <= 9; });
+        const fwd = outs.filter(a => a.eid !== o.eid);
+        const next = fwd.length ? fwd[Math.floor(lifeRnd() * fwd.length)] : null;
+        if(next){ o.eid = next.eid; o.dir = next.dir; o.dist = 0; }
+        else { o.dir = -o.dir; o.dist = 0; }
+        e = VW.edges[o.eid];
+      }
+      lifePlacePed(o);
+    }
+    if(o.x < view.x0 - margin || o.x > view.x1 + margin || o.y < view.y0 - margin || o.y > view.y1 + margin){ LIFE.pPool.push(o); LIFE.peds.splice(i, 1); }
+  }
+}
+
+// ---------------------------------------------------------------- trains and boats
+function lifeRouteAt(r, s, out){
+  s = clamp(s, 0, r.len);
+  let lo = 0, hi = r.cum.length - 1;
+  while(lo < hi - 1){ const m = (lo + hi) >> 1; if(r.cum[m] <= s) lo = m; else hi = m; }
+  const seg = r.cum[lo + 1] - r.cum[lo];
+  const t = seg > 0 ? (s - r.cum[lo]) / seg : 0;
+  const ax = r.pts[lo * 2], ay = r.pts[lo * 2 + 1], bx = r.pts[lo * 2 + 2], by = r.pts[lo * 2 + 3];
+  out.x = ax + (bx - ax) * t; out.y = ay + (by - ay) * t; out.ang = Math.atan2(by - ay, ax - bx);
+  return out;
+}
+
+function lifeUpdateTrains(dt){
+  for(const t of LIFE.trains){
+    t.s += t.dir * t.speed * dt;
+    const tail = (t.cars + 1) * 17;
+    if(t.s > t.route.len + tail && t.dir > 0) t.dir = -1;
+    if(t.s < -tail && t.dir < 0) t.dir = 1;
+    lifeRouteAt(t.route, t.s, LIFE_PT);
+    t.x = LIFE_PT.x; t.y = LIFE_PT.y; t.ang = t.dir > 0 ? LIFE_PT.ang : LIFE_PT.ang + Math.PI;
+  }
+}
+
+function lifeUpdateBoats(dt){
+  const rv = LIFE.river;
+  if(!rv) return;
+  for(const b of LIFE.boats){
+    b.phase += dt * 2.2;
+    b.s += b.dir * b.speed * dt;
+    if(b.s > rv.len - 20){ b.s = rv.len - 20; b.dir = -1; }
+    if(b.s < 20){ b.s = 20; b.dir = 1; }
+    lifeRouteAt(rv, b.s, LIFE_PT);
+    b.x = LIFE_PT.x - Math.sin(LIFE_PT.ang) * b.off;
+    b.y = LIFE_PT.y + Math.cos(LIFE_PT.ang) * b.off;
+    b.ang = b.dir > 0 ? LIFE_PT.ang : LIFE_PT.ang + Math.PI;
+  }
+}
+
+// ---------------------------------------------------------------- population control
+function lifeVisibleEdges(view, fn){
+  const ids = vwQueryCells(VW.roadGrid, view.x0, view.y0, view.x1, view.y1);
+  const edges = [], weights = [];
+  let total = 0;
+  for(const id of ids){
+    const e = VW.edges[id];
+    if(!e || e.dead) continue;
+    if(e.maxX < view.x0 || e.minX > view.x1 || e.maxY < view.y0 || e.minY > view.y1) continue;
+    const w = fn(e);
+    if(w <= 0) continue;
+    edges.push(e); weights.push(w); total += w;
+  }
+  return { edges, weights, total };
+}
+
+function lifeSync(force){
+  const view = lifeView();
+  LIFE.demand = lifeDemandFactor();
+  const tg = lifeTargets(view);
+  if(LIFE.vehicles.length < tg.veh){
+    const pool = lifeVisibleEdges(view, lifeVehWeight);
+    if(pool.total > 0){
+      const add = Math.min(tg.veh - LIFE.vehicles.length, force ? 999 : 12);
+      for(let i = 0; i < add; i++) lifeSpawnVehicle(null, pool.edges, pool.weights, pool.total);
+    }
+  } else if(LIFE.vehicles.length > tg.veh + 6){
+    while(LIFE.vehicles.length > tg.veh) LIFE.vPool.push(LIFE.vehicles.pop());
+  }
+  const yardCount = LIFE.peds.filter(p => p.yard).length;
+  const walkers = LIFE.peds.length - yardCount;
+  if(walkers < tg.ped){
+    const pool = lifeVisibleEdges(view, lifePedWeight);
+    if(pool.total > 0){
+      const add = Math.min(tg.ped - walkers, force ? 999 : 12);
+      for(let i = 0; i < add; i++) lifeSpawnPed(null, pool.edges, pool.weights, pool.total, false);
+    }
+  } else if(walkers > tg.ped + 6){
+    let extra = walkers - tg.ped;
+    for(let i = LIFE.peds.length - 1; i >= 0 && extra > 0; i--) if(!LIFE.peds[i].yard){ LIFE.pPool.push(LIFE.peds[i]); LIFE.peds.splice(i, 1); extra--; }
+  }
+  const yardWant = tg.ped ? Math.round(tg.ped * 0.12) : 0;
+  if(yardCount < yardWant){ for(let i = yardCount; i < Math.min(yardWant, yardCount + 3); i++) lifeSpawnYard(view); }
+  else if(yardCount > yardWant + 2){
+    let extra = yardCount - yardWant;
+    for(let i = LIFE.peds.length - 1; i >= 0 && extra > 0; i--) if(LIFE.peds[i].yard){ LIFE.pPool.push(LIFE.peds[i]); LIFE.peds.splice(i, 1); extra--; }
+  }
+}
+
+function lifeUpdate(dt){
+  if(!LIFE.ready) return;
+  dt = Math.min(dt, 0.1);
+  if(typeof dayClock === "number") dayClock += dt;
+  LIFE.clock += dt;
+  const view = lifeView();
+  LIFE.syncT += dt;
+  if(LIFE.syncT >= 0.25){ LIFE.syncT = 0; lifeSync(false); }
+  lifeUpdateVehicles(dt, view);
+  lifeUpdatePeds(dt, view);
+  lifeUpdateTrains(dt);
+  lifeUpdateBoats(dt);
+}
+
+// ---------------------------------------------------------------- drawing
+function lifeVehSprite(kind, col, dir){
+  const key = kind + col + dir;
+  let c = LIFE.vehSprites.get(key);
+  if(c) return c;
+  c = mkCanvas(160, 176);
+  const g = c.getContext("2d");
+  g.scale(4, 4);
+  if(kind === "semi"){
+    // Cab in the fleet color with a cream box trailer, in the original truck style.
+    const horiz = dir === 1 || dir === 3;
+    g.save();
+    if(horiz){
+      g.translate(dir === 3 ? 40 : 0, 0); g.scale(dir === 3 ? -1 : 1, 1);
+      g.fillStyle = "rgba(15,15,15,0.28)"; g.beginPath(); g.ellipse(20, 27.5, 18, 3, 0, 0, 6.3); g.fill();
+      g.fillStyle = "#EFE9DC"; g.strokeStyle = "rgba(20,20,25,0.6)"; g.lineWidth = 0.6;
+      g.beginPath(); g.roundRect(3, 14.5, 25, 12, 1); g.fill(); g.stroke();
+      g.fillStyle = "#FFFFFF"; g.fillRect(3.6, 14.8, 23.8, 3.4);
+      g.fillStyle = col; g.fillRect(5, 22.5, 21, 1.6);
+      g.fillStyle = col; g.beginPath(); g.roundRect(29, 16, 8, 10.5, 1.5); g.fill(); g.stroke();
+      g.fillStyle = "#3A4E60"; g.fillRect(33, 17, 3.2, 3.4);
+      g.fillStyle = "#FFF3C4"; g.fillRect(36, 23.2, 1.2, 1.6);
+      g.fillStyle = "#1E1F22"; for(const wx of [7, 23, 32.5]){ g.beginPath(); g.arc(wx, 27, 2, 0, 6.3); g.fill(); }
+    } else {
+      g.translate(0, dir === 0 ? 44 : 0); g.scale(1, dir === 0 ? -1 : 1);
+      g.fillStyle = "rgba(15,15,15,0.3)"; g.beginPath(); g.roundRect(15.5, 6, 10, 33, 2); g.fill();
+      g.fillStyle = "#1E1F22"; g.fillRect(13.8, 9, 13, 3); g.fillRect(13.8, 31, 13, 3);
+      g.fillStyle = "#EFE9DC"; g.strokeStyle = "rgba(20,20,25,0.6)"; g.lineWidth = 0.6;
+      g.beginPath(); g.roundRect(14.8, 5, 10.4, 24, 1); g.fill(); g.stroke();
+      g.fillStyle = col; g.beginPath(); g.roundRect(15.2, 29.5, 9.6, 9, 1.6); g.fill(); g.stroke();
+      g.fillStyle = "#3A4E60"; g.fillRect(16.4, 35.2, 7.2, 2.4);
+    }
+    g.restore();
+  } else if(kind === "pickup"){
+    const horiz = dir === 1 || dir === 3;
+    g.save();
+    if(horiz){
+      g.translate(dir === 3 ? 40 : 0, 0); g.scale(dir === 3 ? -1 : 1, 1);
+      g.fillStyle = "rgba(15,15,15,0.3)"; g.beginPath(); g.ellipse(21, 27.5, 11, 3, 0, 0, 6.3); g.fill();
+      g.strokeStyle = "rgba(20,20,25,0.6)"; g.lineWidth = 0.6;
+      g.fillStyle = col; g.beginPath(); g.roundRect(11, 20.5, 19, 6.5, 1.6); g.fill(); g.stroke();
+      g.fillStyle = shade(col, 0.2); g.fillRect(11.6, 20.7, 17.8, 1.8);
+      g.fillStyle = shade(col, -0.25); g.fillRect(11.5, 21.5, 8, 4.6);
+      g.strokeStyle = "rgba(20,20,25,0.45)"; g.strokeRect(11.5, 21.5, 8, 4.6);
+      g.fillStyle = col; g.strokeStyle = "rgba(20,20,25,0.6)";
+      g.beginPath(); g.roundRect(19.5, 16.5, 7.5, 6, 1.4); g.fill(); g.stroke();
+      g.fillStyle = "#3A4E60"; g.fillRect(23.6, 17.4, 2.8, 3.6); g.fillRect(20.2, 17.6, 2.8, 3.4);
+      g.fillStyle = "#FFF3C4"; g.fillRect(28.8, 23.4, 1.3, 1.6); g.fillStyle = "#C0392B"; g.fillRect(11, 23.4, 1.1, 1.6);
+      g.fillStyle = "#1E1F22"; for(const wx of [15, 26.5]){ g.beginPath(); g.arc(wx, 27, 1.9, 0, 6.3); g.fill(); }
+    } else {
+      paintVehicle(g, 20, 24, "car", col, dir);
+      g.fillStyle = shade(col, -0.25);
+      if(dir === 2) g.fillRect(16.4, 15.5, 7.2, 6); else g.fillRect(16.4, 25, 7.2, 6);
+    }
+    g.restore();
+  } else {
+    paintVehicle(g, 20, 24, kind === "delivery" ? "truck" : kind === "bus" ? "bus" : "car", col, dir);
+  }
+  LIFE.vehSprites.set(key, c);
+  return c;
+}
+
+function lifePedSprite(p){
+  const key = p.shirt + p.skin;
+  let c = LIFE.pedSprites.get(key);
+  if(c) return c;
+  c = walkerSprite({ shirt: p.shirt, skin: p.skin, staff: null });
+  LIFE.pedSprites.set(key, c);
+  return c;
+}
+
+function lifeDrawVehicle(g, o, z, simple){
+  if(simple){
+    const L = o.kind === "semi" ? 15 : o.kind === "bus" ? 12 : o.kind === "delivery" ? 10 : 8;
+    const W = o.kind === "car" || o.kind === "pickup" ? 4.2 : 4.8;
+    g.save(); g.translate(o.x, o.y); g.rotate(o.ang); g.scale(1 / z, 1 / z);
+    g.fillStyle = "rgba(17,28,46,0.30)";
+    g.beginPath(); g.roundRect(-L / 2 + 0.8, -W / 2 + 0.9, L, W, 1.6); g.fill();
+    g.fillStyle = o.kind === "semi" || o.kind === "delivery" ? "#EFE9DC" : o.col;
+    g.strokeStyle = "rgba(20,20,25,0.55)"; g.lineWidth = 0.8;
+    g.beginPath(); g.roundRect(-L / 2, -W / 2, L, W, 1.6); g.fill(); g.stroke();
+    if(o.kind === "semi"){ g.fillStyle = o.col; g.fillRect(L / 2 - 3.4, -W / 2 + 0.4, 3, W - 0.8); }
+    g.restore();
+    return;
+  }
+  const a = ((o.ang % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+  const deg = a * 180 / Math.PI;
+  let dir;
+  if(deg > 60 && deg < 120) dir = 2;
+  else if(deg > 240 && deg < 300) dir = 0;
+  else dir = Math.cos(a) < 0 ? 3 : 1;
+  const spr = lifeVehSprite(o.kind, o.col, dir);
+  const k = (o.kind === "semi" ? 1.0 : 0.92) / z;
+  g.save();
+  g.translate(o.x, o.y);
+  if(dir === 1 || dir === 3){
+    const left = Math.cos(a) < 0;
+    g.rotate(left ? o.ang - Math.PI : o.ang);
+    if(left) g.scale(-1, 1);
+  }
+  g.scale(k, k);
+  g.drawImage(spr, -20, -24, 40, 44);
+  g.restore();
+}
+
+function lifeDrawPed(g, p, z){
+  const s = (z < 1 ? 0.8 / z + 0.2 : 1) * 0.95;
+  const bob = p.wait > 0 ? 0 : Math.abs(Math.sin(p.phase)) * 0.6 / z;
+  g.drawImage(lifePedSprite(p), p.x - 5 * s, p.y - bob - 12.5 * s, 14 * s, 15 * s);
+}
+
+function lifeDrawTrainCar(g, kind, col, x, y, ang, z){
+  const spr = carSprite(kind, col, ang);
+  const k = 0.8 / z;
+  g.drawImage(spr, x - 24 * k, y - 28 * k, 48 * k, 48 * k);
+}
+
+function lifeDrawBoat(g, b, z){
+  const k = 0.95 / z;
+  g.save();
+  g.translate(b.x, b.y);
+  const left = Math.cos(b.ang) < 0;
+  g.rotate(left ? b.ang - Math.PI : b.ang);
+  if(left) g.scale(-1, 1);
+  g.scale(k, k);
+  if(b.type === "motor"){
+    paintBoat(g, 0, 0, "motor", 1, 1.2);
+  } else {
+    // Kayak: slim hull with a paddler, in the original boat palette.
+    g.fillStyle = "rgba(255,255,255,0.35)"; g.beginPath(); g.ellipse(-9, 1, 5, 1.4, 0, 0, 6.3); g.fill();
+    g.fillStyle = b.col; g.strokeStyle = "rgba(20,20,20,0.5)"; g.lineWidth = 0.7;
+    g.beginPath(); g.moveTo(-9, 0); g.quadraticCurveTo(-5, -3.2, 0, -3.2); g.quadraticCurveTo(6, -3, 10, 0);
+    g.quadraticCurveTo(6, 3, 0, 3.2); g.quadraticCurveTo(-5, 3.2, -9, 0); g.closePath(); g.fill(); g.stroke();
+    g.fillStyle = "#2E3440"; g.beginPath(); g.ellipse(0, 0, 2.6, 1.8, 0, 0, 6.3); g.fill();
+    g.fillStyle = "#F1C9A5"; g.beginPath(); g.arc(0.4, -0.6, 1.4, 0, 6.3); g.fill();
+    const sw = Math.sin(b.phase) * 0.5;
+    g.strokeStyle = "#4A3626"; g.lineWidth = 0.8;
+    g.beginPath(); g.moveTo(-5, -6 + sw * 3); g.lineTo(5, 6 - sw * 3); g.stroke();
+    g.fillStyle = "#E6DCC8"; g.beginPath(); g.ellipse(-5, -6 + sw * 3, 1.6, 0.9, -0.6, 0, 6.3); g.fill();
+    g.beginPath(); g.ellipse(5, 6 - sw * 3, 1.6, 0.9, -0.6, 0, 6.3); g.fill();
+  }
+  g.restore();
+}
+
+function lifeDraw(g, z, x0, y0, x1, y1){
+  const st = LIFE.stats;
+  st.vehDrawn = 0; st.pedDrawn = 0; st.trainDrawn = 0; st.boatDrawn = 0;
+  if(!LIFE.ready) return;
+  // Keep the visible area populated even while the simulation is paused.
+  if(!LIFE.lastView || Math.abs(LIFE.lastView.x - cam.x) > 1 || Math.abs(LIFE.lastView.y - cam.y) > 1 || LIFE.lastView.z !== z || LIFE.lastView.w !== viewW){
+    LIFE.lastView = { x: cam.x, y: cam.y, z, w: viewW };
+    lifeSync(true);
+  }
+  // Boats and trains sit under road traffic.
+  if(z >= 0.3){
+    for(const b of LIFE.boats){
+      if(b.x < x0 - 30 || b.x > x1 + 30 || b.y < y0 - 30 || b.y > y1 + 30) continue;
+      lifeDrawBoat(g, b, z); st.boatDrawn++;
+    }
+    for(const t of LIFE.trains){
+      const spacing = 16;
+      for(let j = t.cars; j >= 0; j--){
+        const s = t.s - t.dir * j * spacing;
+        if(s < 0 || s > t.route.len) continue;
+        lifeRouteAt(t.route, s, LIFE_PT);
+        if(LIFE_PT.x < x0 - 40 || LIFE_PT.x > x1 + 40 || LIFE_PT.y < y0 - 40 || LIFE_PT.y > y1 + 40) continue;
+        const ang = t.dir > 0 ? LIFE_PT.ang : LIFE_PT.ang + Math.PI;
+        const kind = j === 0 ? "loco" : ((j + t.cars) % 4 === 0 ? "tank" : "box");
+        const col = j === 0 ? "#2E3A4C" : kind === "tank" ? "#333" : LIFE_FREIGHT[(j + t.cars) % LIFE_FREIGHT.length];
+        if(z < 0.7){
+          g.save(); g.translate(LIFE_PT.x, LIFE_PT.y); g.rotate(ang); g.scale(1 / z, 1 / z);
+          g.fillStyle = j === 0 ? "#2E3A4C" : col;
+          g.fillRect(-6, -2.2, 12, 4.4);
+          g.restore();
+        } else lifeDrawTrainCar(g, kind, col, LIFE_PT.x, LIFE_PT.y, ang, z);
+        st.trainDrawn++;
+      }
+    }
+  }
+  if(z >= 0.3){
+    const simple = z < 0.7;
+    for(const o of LIFE.vehicles){
+      if(o.x < x0 - 30 || o.x > x1 + 30 || o.y < y0 - 30 || o.y > y1 + 30) continue;
+      lifeDrawVehicle(g, o, z, simple);
+      st.vehDrawn++;
+    }
+  }
+  if(z >= 0.5){
+    for(const p of LIFE.peds){
+      if(p.x < x0 - 20 || p.x > x1 + 20 || p.y < y0 - 20 || p.y > y1 + 20) continue;
+      lifeDrawPed(g, p, z);
+      st.pedDrawn++;
+    }
+  }
+}
+
+// Compatibility wrappers: the existing simulation calls these names.
+function vwInitVehicles(){ lifeInit(); }
+function vwInitPeds(){ if(!LIFE.ready) lifeInit(); }
+function vwUpdateVehicles(dt){ lifeUpdate(dt); }
+function vwUpdatePeds(dt){ lifeUpdate(dt); }
+
 
 // ---------------------------------------------------------------- GT-Mass V2: Canvas-Spec 2.5D GT Vector Renderer
 const VEC_ZMIN = 0.045;
@@ -11400,52 +12198,10 @@ function vecDraw(syncAll){
     }
   }
 
-  // 4. GT Cars on roads (dropped below z < 0.6 per Canvas LOD spec)
-  if(z >= 0.6){
-    for(let i = 0; i < VW.vehicles.length; i++){
-      const v = VW.vehicles[i];
-      if(v.x < x0 - 20 || v.x > x1 + 20 || v.y < y0 - 20 || v.y > y1 + 20) continue;
-      ctx.save();
-      ctx.translate(v.x, v.y);
-      ctx.rotate(v.ang);
-      const L = v.kind === "bus" ? 10.5 : (v.kind === "truck" ? 8.2 : 4.8);
-      const W = v.kind === "bus" ? 2.7 : (v.kind === "truck" ? 2.5 : 2.1);
-      // Shadow
-      ctx.fillStyle = "rgba(17,28,46,0.28)";
-      ctx.fillRect(-L*0.5 + 0.6, -W*0.5 + 0.7, L, W);
-      // Body
-      ctx.fillStyle = v.col;
-      ctx.beginPath(); ctx.roundRect(-L*0.5, -W*0.5, L, W, W*0.28); ctx.fill();
-      // Roof highlight
-      ctx.fillStyle = "rgba(255,255,255,0.20)";
-      ctx.fillRect(-L*0.28, -W*0.34, L*0.44, W*0.68);
-      // Windshield
-      ctx.fillStyle = "#2A3D5C";
-      ctx.fillRect(L*0.14, -W*0.38, L*0.20, W*0.76);
-      // Headlights
-      ctx.fillStyle = "#FFF4C4";
-      ctx.fillRect(L*0.46, -W*0.38, 0.4, 0.55);
-      ctx.fillRect(L*0.46, W*0.38 - 0.55, 0.4, 0.55);
-      ctx.restore();
-      vecVehDrawn++;
-    }
-  }
-
-  // 5. Downtown Pedestrians on sidewalks (visible at z >= 0.85)
-  if(z >= 0.85){
-    for(let i = 0; i < VW.peds.length; i++){
-      const p = VW.peds[i];
-      if(p.x < x0 - 15 || p.x > x1 + 15 || p.y < y0 - 15 || p.y > y1 + 15) continue;
-      const bob = Math.sin(p.phase) * 0.25;
-      ctx.fillStyle = "rgba(17,28,46,0.25)";
-      ctx.beginPath(); ctx.ellipse(p.x + 0.4, p.y + 0.5, 0.8, 0.5, 0, 0, Math.PI*2); ctx.fill();
-      ctx.fillStyle = p.col;
-      ctx.beginPath(); ctx.arc(p.x, p.y - 0.6 + bob, 0.85, 0, Math.PI*2); ctx.fill();
-      ctx.fillStyle = "#F0CFA8";
-      ctx.beginPath(); ctx.arc(p.x, p.y - 1.5 + bob, 0.55, 0, Math.PI*2); ctx.fill();
-      vecPedDrawn++;
-    }
-  }
+  // 4. Living traffic, people, trains and boats (original GT art, see vec_life.js)
+  lifeDraw(ctx, z, x0, y0, x1, y1);
+  vecVehDrawn = LIFE.stats.vehDrawn;
+  vecPedDrawn = LIFE.stats.pedDrawn;
 
   // 6. Road drawing preview
   if(VW.roadDraft && VW.roadDraft.pts.length >= 2){
@@ -11937,7 +12693,7 @@ function activateVectorEngine(){
     else vecCenterOnM(x * (VW.W / GRID), y * (VW.H / GRID));
   };
   draw = function(){ vecDraw(false); };
-  updateVehicles = function(dt){ vwUpdateVehicles(dt); vwUpdatePeds(dt); };
+  updateVehicles = function(dt){ lifeUpdate(dt); };
   const origRecompute = recompute;
   recompute = function(initial){
     origRecompute(initial);
@@ -11994,6 +12750,10 @@ function activateVectorEngine(){
       buildingsInCity: VW.buildings.filter(b => !b.dead && b.inCity).length,
       poisPlaced: VW.pois.length,
       vehicles: VW.vehicles.length,
+      peds: VW.peds.length,
+      trains: LIFE.trains.length,
+      boats: LIFE.boats.length,
+      life: Object.assign({ demand: LIFE.demand }, LIFE.stats),
       vehDrawn: vecVehDrawn,
       pedDrawn: vecPedDrawn,
       bldgDrawn: vecBldgDrawn,
@@ -12010,7 +12770,7 @@ function activateVectorEngine(){
       const t0 = performance.now();
       for(let i = 0; i < N; i++){
         vwUpdateVehicles(0.016);
-        vwUpdatePeds(0.016);
+        // People advance inside lifeUpdate.
         vecDraw(false);
       }
       const ms = performance.now() - t0;
